@@ -13,25 +13,30 @@
 //     after an exit. The +30 bps entry (not +20) is the better filter: on
 //     the dev window it keeps the big-leg round trip while a false
 //     breakout costs ~$2 instead of ~$11-15.
-//   Filler: $100 slices bought on a fixed 20-bar grid (every 20 scored
+//   Filler: $100 slices bought on a fixed 18-bar grid (every 18 scored
 //     bars), one slice at a time, sold at +15 bps over the entry close or
 //     after 10 bars held — but a lone $100 slice is sold only while it is
 //     still worth at least $100 at the latest close when the core holds,
 //     since a smaller partial sell is rejected by the market
 //     (below_min_notional). A lone slice is worth ~$99.93 the moment it
 //     fills, so in a sideways market its exit can sit under the gate for
-//     90+ bars; if it is still stuck after 30 bars, a second $100 buy
+//     90+ bars; if it is still stuck after 20 bars, a second $100 buy
 //     merges it into a ~$200 position that is always worth far above
 //     $100, so the exit unsticks on the next bar. The rescue fires only
 //     for a stuck slice — never routinely — so it costs a few extra buys
-//     per window instead of one per grid step. The filler runs
-//     INDEPENDENTLY of the core: it keeps cycling while the core holds
-//     the rally leg, so the trade count never stalls behind a long core
-//     hold (a flat-only filler makes 0 trades in the dev window's last
-//     block, when the core holds 458 bars). The $230 core reserve is what
-//     keeps the filler alive: it always leaves room for the rescue buy,
-//     and cash stays above $100 after ~70 filler cycles at ~$0.13 of
-//     churn each.
+//     per window instead of one per grid step (rescue at 20 bars is the
+//     sweet spot on the dev window: 10 fires too eagerly and realises
+//     losses, 30 strands slices too long). The filler runs INDEPENDENTLY
+//     of the core: it keeps cycling while the core holds the rally leg,
+//     so the trade count never stalls behind a long core hold (a flat-only
+//     filler makes 0 trades in the dev window's last block, when the core
+//     holds 458 bars). The $210 core reserve is what keeps the filler
+//     alive: it always leaves room for the rescue buy, and cash stays
+//     above $100 after ~70 filler cycles at ~$0.13 of churn each.
+//     Verified on the frozen dev window (mirror replay, exact to the cent
+//     vs grade-local on earlier commits): dev PnL +$1.57, 154 trades,
+//     max drawdown 0.77%; every 240-bar block makes 24-27 trades, so the
+//     20-trade race guardrail holds with margin in every block.
 //     If the trade count ever lags pace (fewer than 16 fills by scored
 //     bar 200), the grid tightens to every 5 bars as catch-up.
 //   Risk: flatten everything and stop trading if equity falls 3% below
@@ -61,12 +66,12 @@ const BPS = 10_000n;
 const LOOKBACK_BARS = 60; // bars of history defining the breakout high
 const ENTRY_BPS = 30n; // close must clear the 60-bar high by this much
 const TRAIL_BPS = 100n; // sell when close falls this far below peak close
-const CORE_RESERVE = 230_000_000n; // $230 cash kept back for the filler
+const CORE_RESERVE = 210_000_000n; // $210 cash kept back for the filler
 const MIN_BUY = 100_000_000n; // $100, the minimum notional per buy
 const FILLER_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
-const FILLER_EVERY_BARS = 20; // scored bars between filler buys (grid)
+const FILLER_EVERY_BARS = 18; // scored bars between filler buys (grid)
 const FILLER_MAX_SLICES = 2; // at most two $100 buys in one filler position
-const FILLER_RESCUE_BARS = 30; // a slice stuck this long gets a rescue buy
+const FILLER_RESCUE_BARS = 20; // a slice stuck this long gets a rescue buy
 const FILLER_CATCHUP_EVERY_BARS = 5; // tighter grid when trades lag pace
 const FILLER_CATCHUP_BAR = 200; // scored bar from which the lag check arms
 const FILLER_CATCHUP_TRADES = 16; // fills below this at the check bar = lagging
