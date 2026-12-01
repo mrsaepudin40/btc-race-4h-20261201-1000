@@ -11,22 +11,23 @@ whose only job is to clear the race guardrail (≥ 20 trades, each buy
 
 - **Core:** no core position and the latest close breaks the 60-bar high
   (excluding the current bar) by at least 30 bps → buy all cash except
-  a $120 reserve. While holding, track the peak close since entry; when
+  a $230 reserve. While holding, track the peak close since entry; when
   the close falls 100 bps below that peak, sell the whole position.
   Re-entry allowed after an exit. The +30 bps entry is the better
   filter: on the dev window it keeps the big-leg round trip while a
   false breakout costs ~$2 instead of ~$11–15.
-- **Filler:** a $100 slice bought on a fixed 18-bar grid (every 18 scored
-  bars, whenever no filler slice is held), sold at +15 bps over its
-  entry close or after 10 bars held. The filler runs INDEPENDENTLY of
-  the core: it keeps cycling while the core holds the rally leg, so the
-  trade count never stalls behind a long core hold. (A flat-only filler
-  makes 0 trades in the dev window's last block, when the core holds
-  458 bars.) The $150 core reserve is what keeps the filler alive:
-  without it, one filler cycle bleeds cash below the $100 minimum buy
-  and the filler dies for the rest of the window. If the trade count
-  ever lags pace (fewer than 16 fills by scored bar 200), the grid
-  tightens to every 5 bars as catch-up.
+- **Filler:** $100 slices bought on a fixed 20-bar grid (every 20 scored
+  bars), up to two buys merged into one filler position, sold at +15 bps
+  over the first buy's entry close or after 10 bars held. A lone $100
+  slice is worth ~$99.93 the moment it fills, so in a sideways market
+  its exit can sit under the $100 minimum-sell gate for 90+ bars; the
+  second $100 buy merges it into a ~$200 position that is always worth
+  far above $100, so the rescue buy unsticks the exit within one grid
+  step. The filler runs INDEPENDENTLY of the core: it keeps cycling
+  while the core holds the rally leg. The $230 core reserve always
+  leaves room for the rescue buy. If the trade count ever lags pace
+  (fewer than 16 fills by scored bar 200), the grid tightens to every
+  5 bars as catch-up.
 - **Risk:** flatten everything and stop trading if equity falls 3% below
   its peak (far inside the 25% race limit). Buy slippage cap 200 bps,
   sell cap 300 bps. At most one order per reply. No shorts, no leverage,

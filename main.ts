@@ -7,26 +7,29 @@
 //
 //   Core: no core position and the latest close breaks the 60-bar high
 //     (excluding the current bar) by at least 30 bps -> buy all cash
-//     except a $120 reserve. While holding, track the peak close since
+//     except a $230 reserve. While holding, track the peak close since
 //     entry; when the close falls 100 bps below that peak, sell the whole
 //     position (core slice plus any filler slice). Re-entry is allowed
 //     after an exit. The +30 bps entry (not +20) is the better filter: on
 //     the dev window it keeps the big-leg round trip while a false
 //     breakout costs ~$2 instead of ~$11-15.
-//   Filler: a $100 slice bought on a fixed 18-bar grid (every 18 scored
-//     bars, whenever no filler slice is held), sold at +15 bps over its
-//     entry close or after 10 bars held — but only when the slice is still
-//     worth at least $100 at the latest close while the core holds, since
-//     a smaller partial sell is rejected by the market (below_min_notional)
-//     and would just be retried every bar. The filler runs INDEPENDENTLY of
-//     the core: it keeps cycling while the core holds the rally leg, so
-//     the trade count never stalls behind a long core hold (a flat-only
-//     filler makes 0 trades in the dev window's last block, when the core
-//     holds 458 bars). The $120 core reserve is what keeps the filler
-//     alive: without it, one filler cycle bleeds cash below the $100
-//     minimum buy and the filler dies for the rest of the window. ($120
-//     leaves cash above $100 after ~80 filler cycles at ~$0.12 of churn
-//     each.)
+//   Filler: $100 slices bought on a fixed 20-bar grid (every 20 scored
+//     bars), up to two buys merged into one filler position, sold at
+//     +15 bps over the first buy's entry close or after 10 bars held —
+//     but a lone $100 slice is sold only while it is still worth at
+//     least $100 at the latest close when the core holds, since a smaller
+//     partial sell is rejected by the market (below_min_notional). A lone
+//     slice is worth ~$99.93 the moment it fills, so in a sideways market
+//     its exit can sit under the gate for 90+ bars; the second $100 buy
+//     merges it into a ~$200 position that is always worth far above
+//     $100, so the rescue buy unsticks the exit within one grid step.
+//     The filler runs INDEPENDENTLY of the core: it keeps cycling while
+//     the core holds the rally leg, so the trade count never stalls behind
+//     a long core hold (a flat-only filler makes 0 trades in the dev
+//     window's last block, when the core holds 458 bars). The $230 core
+//     reserve is what keeps the filler alive: it always leaves room for
+//     the rescue buy, and cash stays above $100 after ~70 filler cycles
+//     at ~$0.13 of churn each.
 //     If the trade count ever lags pace (fewer than 16 fills by scored
 //     bar 200), the grid tightens to every 5 bars as catch-up.
 //   Risk: flatten everything and stop trading if equity falls 3% below
@@ -56,10 +59,11 @@ const BPS = 10_000n;
 const LOOKBACK_BARS = 60; // bars of history defining the breakout high
 const ENTRY_BPS = 30n; // close must clear the 60-bar high by this much
 const TRAIL_BPS = 100n; // sell when close falls this far below peak close
-const CORE_RESERVE = 120_000_000n; // $120 cash kept back for the filler
+const CORE_RESERVE = 230_000_000n; // $230 cash kept back for the filler
 const MIN_BUY = 100_000_000n; // $100, the minimum notional per buy
 const FILLER_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
-const FILLER_EVERY_BARS = 18; // scored bars between filler buys (grid)
+const FILLER_EVERY_BARS = 20; // scored bars between filler buys (grid)
+const FILLER_MAX_SLICES = 2; // at most two $100 buys in one filler position
 const FILLER_CATCHUP_EVERY_BARS = 5; // tighter grid when trades lag pace
 const FILLER_CATCHUP_BAR = 200; // scored bar from which the lag check arms
 const FILLER_CATCHUP_TRADES = 16; // fills below this at the check bar = lagging
@@ -121,6 +125,7 @@ class Bot {
   private trades = 0;
   private coreQty = 0n;
   private fillerQty = 0n;
+  private fillerBuys = 0;
   private sliceByClient = new Map<string, "core" | "filler">();
   private peakClose = 0n;
   private fillerEntryClose = 0n;
@@ -184,16 +189,21 @@ class Bot {
           this.coreQty += qty;
           coreFilled = true;
         } else {
+          // Only the first buy of a filler position arms its entry rule;
+          // a second buy merges into the same position.
+          if (this.fillerBuys === 0) fillerFilled = true;
           this.fillerQty += qty;
-          fillerFilled = true;
+          this.fillerBuys += 1;
         }
       } else if (fill.side === "sell") {
         if (slice === "filler") {
           this.fillerQty -= qty;
+          if (this.fillerQty === 0n) this.fillerBuys = 0;
         } else {
           // A "core"-tagged sell sells the whole position.
           this.coreQty = 0n;
           this.fillerQty = 0n;
+          this.fillerBuys = 0;
         }
       }
     }
@@ -276,8 +286,13 @@ class Bot {
       }
     }
 
-    // Timer filler: $100 on the grid, whenever no filler slice is held.
-    if (this.fillerQty === 0n && cash >= FILLER_NOTIONAL) {
+    // Timer filler: $100 on the grid, up to two buys per filler position.
+    // A second buy merges into the position: a lone $100 slice is worth
+    // ~$99.93 the moment it fills, so its exit can sit under the $100
+    // minimum-sell gate for 90+ bars in a sideways market; a merged $200
+    // slice is always worth far above $100, so the rescue buy unsticks
+    // the exit within one grid step.
+    if (this.fillerBuys < FILLER_MAX_SLICES && cash >= FILLER_NOTIONAL) {
       const every =
         this.scoredSeen >= FILLER_CATCHUP_BAR &&
         this.trades < FILLER_CATCHUP_TRADES
