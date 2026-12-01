@@ -50,10 +50,10 @@ and the guardrail.
 
 | Check | Result |
 |---|---|
-| Dev net PnL (1,440 bars) | +$1.57 (mirror replay; grade-local to confirm) |
-| Dev trades / max drawdown | 154 trades / 0.77% |
+| Dev net PnL (1,440 bars) | +$1.57 |
+| Dev trades / max drawdown | 154 trades / 0.77% (0 rejected orders) |
 | Per-240-bar block trades (offline mirror replay) | 25, 27, 26, 27, 25, 24 — every block clears 20 |
-| Two grade-local runs | byte-identical action logs (to confirm) |
+| Two grade-local runs | byte-identical action logs (`93a86bb1…`) |
 
 ## Implementation
 
