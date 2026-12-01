@@ -9,23 +9,32 @@ One patient round trip on the day's big leg, plus a dense timer filler
 whose only job is to clear the race guardrail (≥ 20 trades, each buy
 ≥ $100) on any 4-hour window, even a flat one.
 
-- **Core:** flat and the latest close breaks the 60-bar high (excluding
-  the current bar) by at least 30 bps → buy 100% of cash. While holding,
-  track the peak close since entry; when the close falls 100 bps below
-  that peak, sell the whole position. Re-entry allowed after an exit.
-  The +30 bps entry is the better filter: on the dev window it keeps the
-  same +$14 round trip as the +20 bps entry while a false breakout costs
-  ~$2 instead of ~$11–15.
-- **Filler:** while flat with no core position, buy $100 every 15 scored
-  bars; sell at +25 bps over the entry close, or after 10 bars held.
-  On every 240-bar block of the dev window this yields 20–24 trades —
-  the only tested mechanism that clears the guardrail in all 6 blocks.
-  If the trade count ever lags pace (fewer than 16 fills by scored bar
-  200), the filler tightens to every 5 bars as catch-up.
+- **Core:** no core position and the latest close breaks the 60-bar high
+  (excluding the current bar) by at least 30 bps → buy all cash except
+  a $150 reserve. While holding, track the peak close since entry; when
+  the close falls 100 bps below that peak, sell the whole position.
+  Re-entry allowed after an exit. The +30 bps entry is the better
+  filter: on the dev window it keeps the big-leg round trip while a
+  false breakout costs ~$2 instead of ~$11–15.
+- **Filler:** a $100 slice bought on a fixed 18-bar grid (every 18 scored
+  bars, whenever no filler slice is held), sold at +15 bps over its
+  entry close or after 10 bars held. The filler runs INDEPENDENTLY of
+  the core: it keeps cycling while the core holds the rally leg, so the
+  trade count never stalls behind a long core hold. (A flat-only filler
+  makes 0 trades in the dev window's last block, when the core holds
+  458 bars.) The $150 core reserve is what keeps the filler alive:
+  without it, one filler cycle bleeds cash below the $100 minimum buy
+  and the filler dies for the rest of the window. If the trade count
+  ever lags pace (fewer than 16 fills by scored bar 200), the grid
+  tightens to every 5 bars as catch-up.
 - **Risk:** flatten everything and stop trading if equity falls 3% below
   its peak (far inside the 25% race limit). Buy slippage cap 200 bps,
   sell cap 300 bps. At most one order per reply. No shorts, no leverage,
   no position above 100% of equity.
+
+The two slices share one account position: the bot tracks each slice's
+quantity from the fills (attributed by client_id), so a filler sell
+sells only the filler quantity while the core keeps riding.
 
 ## Why not the usual baselines
 
@@ -43,6 +52,7 @@ and the guardrail.
 |---|---|
 | Dev net PnL (1,440 bars) | see grade output |
 | Dev trades / max drawdown | see grade output |
+| Per-240-bar block trades (offline mirror replay) | 25–27 in every block |
 | Two grade-local runs | byte-identical action logs |
 
 ## Implementation
