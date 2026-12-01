@@ -15,7 +15,10 @@
 //     breakout costs ~$2 instead of ~$11-15.
 //   Filler: a $100 slice bought on a fixed 18-bar grid (every 18 scored
 //     bars, whenever no filler slice is held), sold at +15 bps over its
-//     entry close or after 10 bars held. The filler runs INDEPENDENTLY of
+//     entry close or after 10 bars held — but only when the slice is still
+//     worth at least $100 at the latest close while the core holds, since
+//     a smaller partial sell is rejected by the market (below_min_notional)
+//     and would just be retried every bar. The filler runs INDEPENDENTLY of
 //     the core: it keeps cycling while the core holds the rally leg, so
 //     the trade count never stalls behind a long core hold (a flat-only
 //     filler makes 0 trades in the dev window's last block, when the core
@@ -254,14 +257,22 @@ class Bot {
       }
     }
 
-    // Filler exit: sells only the filler slice.
+    // Filler exit: sells only the filler slice. A partial sell must be
+    // worth at least $100 at the latest close (below_min_notional) unless
+    // it empties the position, so while the core holds, a slice that has
+    // dipped under $100 waits instead of sending an order the market
+    // would reject every bar; it sells once its value recovers, or rides
+    // out with the core's whole-position exit.
     if (this.fillerQty > 0n) {
       this.fillerHeldBars += 1;
       if (
         close * BPS >= this.fillerEntryClose * (BPS + FILLER_TAKE_BPS) ||
         this.fillerHeldBars >= FILLER_MAX_HOLD_BARS
       ) {
-        return [this.sell(this.fillerQty, "filler")];
+        const sliceValue = (this.fillerQty * close) / 10_000_000n;
+        if (this.coreQty === 0n || sliceValue >= MIN_BUY) {
+          return [this.sell(this.fillerQty, "filler")];
+        }
       }
     }
 
