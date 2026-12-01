@@ -1,0 +1,306 @@
+// Trend-rider core + timer filler for make.fun btc-race-4h-20261201-1000.
+//
+// Races cbBTC/USDC on 1-minute bars, long only, starting from 1,000 USDC.
+// One patient round trip on the day's big leg, plus a dense timer filler
+// whose only job is to clear the race guardrail (>= 20 trades, each buy
+// >= $100) on any 4-hour window, even a flat one.
+//
+//   Core: flat and the latest close breaks the 60-bar high (excluding the
+//     current bar) by at least 30 bps -> buy 100% of cash. While holding,
+//     track the peak close since entry; when the close falls 100 bps below
+//     that peak, sell the whole position. Re-entry is allowed after an exit.
+//     The +30 bps entry (not +20) is the better filter: on the dev window
+//     it keeps the same +$14 round trip while a false breakout costs ~$2
+//     instead of ~$11-15.
+//   Filler: while flat with no core position, buy $100 every 15 scored
+//     bars; sell at +25 bps over the entry close, or after 10 bars held.
+//     On every 240-bar block of the dev window this yields 20-24 trades,
+//     the only tested mechanism that clears the guardrail in all 6 blocks.
+//     If the trade count is ever far behind pace (fewer than 16 fills by
+//     scored bar 200), the filler tightens to every 5 bars as catch-up.
+//   Risk: flatten everything and stop trading if equity falls 3% below
+//     its peak (far inside the 25% race limit; observed drawdowns are
+//     0.7-3.0%). Buy slippage cap 200 bps, sell cap 300 bps. At most one
+//     order per reply. No shorts, no leverage, no position above 100% of
+//     equity.
+//
+// All decisions use exact integer arithmetic (BigInt) on the raw price
+// units the harness sends. No floats, no clock, no network, no environment,
+// no files. The bot is a pure function of bar history + account state, so
+// two runs on the same window produce byte-identical action logs.
+//
+// Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on stdin/stdout.
+// One reply per batch, echoing its seq. Orders decided on a batch fill at
+// the next bar's open; a sell rejected for slippage is retried on the next
+// bar because the position is tracked from the account, not from orders sent.
+
+import { createInterface } from "node:readline";
+
+const SYMBOL = "CBBTC";
+const BPS = 10_000n;
+
+const LOOKBACK_BARS = 60; // bars of history defining the breakout high
+const ENTRY_BPS = 30n; // close must clear the 60-bar high by this much
+const TRAIL_BPS = 100n; // sell when close falls this far below peak close
+const FILLER_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
+const FILLER_EVERY_BARS = 15; // scored bars between filler buys, flat only
+const FILLER_CATCHUP_EVERY_BARS = 5; // tighter cadence when trades lag pace
+const FILLER_CATCHUP_BAR = 200; // scored bar from which the lag check arms
+const FILLER_CATCHUP_TRADES = 16; // fills below this at the check bar = lagging
+const FILLER_TAKE_BPS = 25n; // filler sells at +25 bps over its entry close
+const FILLER_MAX_HOLD_BARS = 10; // filler sells after this many bars held
+const DRAWDOWN_FLATTEN_BPS = 300n; // flatten + halt at 3% equity drawdown
+const BUY_SLIPPAGE_BPS = 200;
+const SELL_SLIPPAGE_BPS = 300;
+
+type Mode = "flat" | "pending-core" | "core" | "pending-filler" | "filler";
+
+interface Order {
+  side: "buy" | "sell";
+  client_id: string;
+  symbol: string;
+  notional_quote_units?: string;
+  qty?: string;
+  max_slippage_bps: number;
+}
+
+interface Bar {
+  symbol: string;
+  c: string;
+}
+
+interface Fill {
+  client_id: string;
+  status: string;
+}
+
+interface Position {
+  symbol: string;
+  qty: string;
+}
+
+interface Batch {
+  type: string;
+  seq: number;
+  bars: Bar[];
+  fills: Fill[];
+  account: {
+    cash_quote_units: string;
+    equity_quote_units: string;
+    positions: Position[];
+  };
+}
+
+interface Hello {
+  type: string;
+  protocol: string;
+  capital: { quote_units: string };
+  warmup_bars?: number;
+}
+
+class Bot {
+  private warmupBars = 0;
+  private closes: bigint[] = [];
+  private scoredSeen = 0;
+  private trades = 0;
+  private mode: Mode = "flat";
+  private pendingSeq = -1;
+  private peakClose = 0n;
+  private fillerEntryClose = 0n;
+  private fillerHeldBars = 0;
+  private fillerTimer = 0;
+  private peakEquity = 0n;
+  private halted = false;
+  private nextId = 1;
+
+  constructor(hello: Hello) {
+    this.warmupBars = hello.warmup_bars ?? 0;
+    this.peakEquity = BigInt(hello.capital.quote_units);
+  }
+
+  private clientId(): string {
+    const id = "o" + String(this.nextId);
+    this.nextId += 1;
+    return id;
+  }
+
+  private buy(notional: bigint): Order {
+    return {
+      side: "buy",
+      client_id: this.clientId(),
+      symbol: SYMBOL,
+      notional_quote_units: notional.toString(),
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
+    };
+  }
+
+  private sellAll(held: bigint): Order {
+    return {
+      side: "sell",
+      client_id: this.clientId(),
+      symbol: SYMBOL,
+      qty: held.toString(),
+      max_slippage_bps: SELL_SLIPPAGE_BPS,
+    };
+  }
+
+  /** Fold a batch in: fills, account, then the new bar. Returns held qty. */
+  applyBatch(batch: Batch): bigint {
+    for (const fill of batch.fills ?? []) {
+      if (fill.status === "filled" && !fill.client_id.startsWith("_")) {
+        this.trades += 1;
+      }
+    }
+    const account = batch.account;
+    const equity = BigInt(account.equity_quote_units);
+    if (equity > this.peakEquity) this.peakEquity = equity;
+    let held = 0n;
+    for (const pos of account.positions ?? []) {
+      if (pos.symbol === SYMBOL) held = BigInt(pos.qty);
+    }
+    for (const bar of batch.bars ?? []) {
+      if (bar.symbol === SYMBOL) this.closes.push(BigInt(bar.c));
+    }
+    return held;
+  }
+
+  decide(seq: number, held: bigint, cash: bigint): Order[] {
+    if (seq < this.warmupBars) return []; // warmup bars build history only
+    this.scoredSeen += 1;
+    if (this.closes.length === 0) return [];
+    const close = this.closes[this.closes.length - 1];
+
+    // A pending order that never produced a position was rejected: forget it.
+    if (
+      (this.mode === "pending-core" || this.mode === "pending-filler") &&
+      held === 0n &&
+      seq > this.pendingSeq + 1
+    ) {
+      this.mode = "flat";
+    }
+
+    // A position just appeared under a pending order: arm its exit rule.
+    if (held > 0n && this.mode === "pending-core") {
+      this.mode = "core";
+      this.peakClose = close;
+    } else if (held > 0n && this.mode === "pending-filler") {
+      this.mode = "filler";
+      this.fillerEntryClose = close;
+      this.fillerHeldBars = 0;
+    }
+
+    // Drawdown guard: flatten everything and stop trading for the window.
+    if (!this.halted && this.peakEquity > 0n) {
+      const equity = this.equityNow(held, close, cash);
+      if (equity * BPS <= this.peakEquity * (BPS - DRAWDOWN_FLATTEN_BPS)) {
+        this.halted = true;
+        if (held > 0n) return [this.sellAll(held)];
+        return [];
+      }
+    }
+    if (this.halted) return [];
+
+    if (held > 0n) {
+      if (this.mode === "core") {
+        if (close > this.peakClose) this.peakClose = close;
+        if (close * BPS <= this.peakClose * (BPS - TRAIL_BPS)) {
+          return [this.sellAll(held)];
+        }
+        return [];
+      }
+      if (this.mode === "filler") {
+        this.fillerHeldBars += 1;
+        if (
+          close * BPS >= this.fillerEntryClose * (BPS + FILLER_TAKE_BPS) ||
+          this.fillerHeldBars >= FILLER_MAX_HOLD_BARS
+        ) {
+          return [this.sellAll(held)];
+        }
+        return [];
+      }
+      // Position held but mode unknown (should not happen): hold it.
+      return [];
+    }
+
+    // Flat: the position is gone (or was never held).
+    if (this.mode === "core" || this.mode === "filler") {
+      this.mode = "flat";
+      this.fillerTimer = 0;
+    }
+    if (cash <= 0n) return [];
+
+    // Core breakout entry: close clears the 60-bar high by 30 bps.
+    if (this.closes.length >= LOOKBACK_BARS + 1) {
+      const high = this.highExcludingCurrent();
+      if (close * BPS >= high * (BPS + ENTRY_BPS)) {
+        this.mode = "pending-core";
+        this.pendingSeq = seq;
+        return [this.buy(cash)];
+      }
+    }
+
+    // Timer filler: $100 every 15 flat bars (every 5 if trades lag pace).
+    const every =
+      this.scoredSeen >= FILLER_CATCHUP_BAR &&
+      this.trades < FILLER_CATCHUP_TRADES
+        ? FILLER_CATCHUP_EVERY_BARS
+        : FILLER_EVERY_BARS;
+    this.fillerTimer += 1;
+    if (this.fillerTimer >= every && cash >= FILLER_NOTIONAL) {
+      this.fillerTimer = 0;
+      this.mode = "pending-filler";
+      this.pendingSeq = seq;
+      return [this.buy(FILLER_NOTIONAL)];
+    }
+    return [];
+  }
+
+  /** Highest close of the 60 bars before the current one. */
+  private highExcludingCurrent(): bigint {
+    let high = 0n;
+    const start = this.closes.length - LOOKBACK_BARS - 1;
+    for (let i = start; i < this.closes.length - 1; i += 1) {
+      if (this.closes[i] > high) high = this.closes[i];
+    }
+    return high;
+  }
+
+  /** Equity at the latest close, from the account's own cash + position. */
+  private equityNow(held: bigint, close: bigint, cash: bigint): bigint {
+    if (held === 0n || this.closes.length === 0) return cash;
+    // qty_scale 8, price_scale 5, quote_scale 6: value = qty * price / 10^7.
+    return cash + (held * close) / 10_000_000n;
+  }
+}
+
+async function main(): Promise<void> {
+  let bot: Bot | null = null;
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    const msg = JSON.parse(trimmed) as Hello | Batch | { type: string };
+    if (msg.type === "hello") {
+      const hello = msg as Hello;
+      if (hello.protocol !== "agent-fun/bars-replay/v1") {
+        throw new Error("unexpected protocol: " + String(hello.protocol));
+      }
+      bot = new Bot(hello);
+    } else if (msg.type === "batch") {
+      const batch = msg as Batch;
+      const held = bot!.applyBatch(batch);
+      const cash = BigInt(batch.account.cash_quote_units);
+      const orders = bot!.decide(batch.seq, held, cash);
+      process.stdout.write(
+        JSON.stringify({ type: "reply", seq: batch.seq, orders }) + "\n",
+      );
+    } else if (msg.type === "done") {
+      return;
+    } else {
+      throw new Error("unknown message type: " + String(msg.type));
+    }
+  }
+  throw new Error("input ended before done");
+}
+
+await main();
