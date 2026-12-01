@@ -11,7 +11,7 @@ whose only job is to clear the race guardrail (≥ 20 trades, each buy
 
 - **Core:** no core position and the latest close breaks the 60-bar high
   (excluding the current bar) by at least 30 bps → buy all cash except
-  a $150 reserve. While holding, track the peak close since entry; when
+  a $120 reserve. While holding, track the peak close since entry; when
   the close falls 100 bps below that peak, sell the whole position.
   Re-entry allowed after an exit. The +30 bps entry is the better
   filter: on the dev window it keeps the big-leg round trip while a

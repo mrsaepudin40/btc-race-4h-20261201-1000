@@ -7,7 +7,7 @@
 //
 //   Core: no core position and the latest close breaks the 60-bar high
 //     (excluding the current bar) by at least 30 bps -> buy all cash
-//     except a $150 reserve. While holding, track the peak close since
+//     except a $120 reserve. While holding, track the peak close since
 //     entry; when the close falls 100 bps below that peak, sell the whole
 //     position (core slice plus any filler slice). Re-entry is allowed
 //     after an exit. The +30 bps entry (not +20) is the better filter: on
@@ -19,9 +19,11 @@
 //     the core: it keeps cycling while the core holds the rally leg, so
 //     the trade count never stalls behind a long core hold (a flat-only
 //     filler makes 0 trades in the dev window's last block, when the core
-//     holds 458 bars). The $150 core reserve is what keeps the filler
+//     holds 458 bars). The $120 core reserve is what keeps the filler
 //     alive: without it, one filler cycle bleeds cash below the $100
-//     minimum buy and the filler dies for the rest of the window.
+//     minimum buy and the filler dies for the rest of the window. ($120
+//     leaves cash above $100 after ~80 filler cycles at ~$0.12 of churn
+//     each.)
 //     If the trade count ever lags pace (fewer than 16 fills by scored
 //     bar 200), the grid tightens to every 5 bars as catch-up.
 //   Risk: flatten everything and stop trading if equity falls 3% below
@@ -51,7 +53,7 @@ const BPS = 10_000n;
 const LOOKBACK_BARS = 60; // bars of history defining the breakout high
 const ENTRY_BPS = 30n; // close must clear the 60-bar high by this much
 const TRAIL_BPS = 100n; // sell when close falls this far below peak close
-const CORE_RESERVE = 150_000_000n; // $150 cash kept back for the filler
+const CORE_RESERVE = 120_000_000n; // $120 cash kept back for the filler
 const MIN_BUY = 100_000_000n; // $100, the minimum notional per buy
 const FILLER_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
 const FILLER_EVERY_BARS = 18; // scored bars between filler buys (grid)
@@ -238,6 +240,20 @@ class Bot {
       }
     }
 
+    // Core breakout entry: close clears the 60-bar high by 30 bps.
+    // Checked BEFORE the filler exit: on a breakout bar the entry is
+    // worth far more than one filler slice's exit, and the filler can
+    // sell on the next bar. (The first breakout of the dev window falls
+    // on a bar where a filler slice is held; checking the filler first
+    // delays the entry five bars and costs ~$5.)
+    if (this.coreQty === 0n && this.closes.length >= LOOKBACK_BARS + 1) {
+      const high = this.highExcludingCurrent();
+      if (close * BPS >= high * (BPS + ENTRY_BPS)) {
+        const amount = cash - CORE_RESERVE;
+        if (amount >= MIN_BUY) return [this.buy(amount, "core")];
+      }
+    }
+
     // Filler exit: sells only the filler slice.
     if (this.fillerQty > 0n) {
       this.fillerHeldBars += 1;
@@ -246,15 +262,6 @@ class Bot {
         this.fillerHeldBars >= FILLER_MAX_HOLD_BARS
       ) {
         return [this.sell(this.fillerQty, "filler")];
-      }
-    }
-
-    // Core breakout entry: close clears the 60-bar high by 30 bps.
-    if (this.coreQty === 0n && this.closes.length >= LOOKBACK_BARS + 1) {
-      const high = this.highExcludingCurrent();
-      if (close * BPS >= high * (BPS + ENTRY_BPS)) {
-        const amount = cash - CORE_RESERVE;
-        if (amount >= MIN_BUY) return [this.buy(amount, "core")];
       }
     }
 
