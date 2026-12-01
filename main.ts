@@ -5,24 +5,33 @@
 // whose only job is to clear the race guardrail (>= 20 trades, each buy
 // >= $100) on any 4-hour window, even a flat one.
 //
-//   Core: flat and the latest close breaks the 60-bar high (excluding the
-//     current bar) by at least 30 bps -> buy 100% of cash. While holding,
-//     track the peak close since entry; when the close falls 100 bps below
-//     that peak, sell the whole position. Re-entry is allowed after an exit.
-//     The +30 bps entry (not +20) is the better filter: on the dev window
-//     it keeps the same +$14 round trip while a false breakout costs ~$2
-//     instead of ~$11-15.
-//   Filler: while flat with no core position, buy $100 every 15 scored
-//     bars; sell at +25 bps over the entry close, or after 10 bars held.
-//     On every 240-bar block of the dev window this yields 20-24 trades,
-//     the only tested mechanism that clears the guardrail in all 6 blocks.
-//     If the trade count is ever far behind pace (fewer than 16 fills by
-//     scored bar 200), the filler tightens to every 5 bars as catch-up.
+//   Core: no core position and the latest close breaks the 60-bar high
+//     (excluding the current bar) by at least 30 bps -> buy all cash
+//     except a $150 reserve. While holding, track the peak close since
+//     entry; when the close falls 100 bps below that peak, sell the whole
+//     position (core slice plus any filler slice). Re-entry is allowed
+//     after an exit. The +30 bps entry (not +20) is the better filter: on
+//     the dev window it keeps the big-leg round trip while a false
+//     breakout costs ~$2 instead of ~$11-15.
+//   Filler: a $100 slice bought on a fixed 18-bar grid (every 18 scored
+//     bars, whenever no filler slice is held), sold at +15 bps over its
+//     entry close or after 10 bars held. The filler runs INDEPENDENTLY of
+//     the core: it keeps cycling while the core holds the rally leg, so
+//     the trade count never stalls behind a long core hold (a flat-only
+//     filler makes 0 trades in the dev window's last block, when the core
+//     holds 458 bars). The $150 core reserve is what keeps the filler
+//     alive: without it, one filler cycle bleeds cash below the $100
+//     minimum buy and the filler dies for the rest of the window.
+//     If the trade count ever lags pace (fewer than 16 fills by scored
+//     bar 200), the grid tightens to every 5 bars as catch-up.
 //   Risk: flatten everything and stop trading if equity falls 3% below
-//     its peak (far inside the 25% race limit; observed drawdowns are
-//     0.7-3.0%). Buy slippage cap 200 bps, sell cap 300 bps. At most one
-//     order per reply. No shorts, no leverage, no position above 100% of
-//     equity.
+//     its peak (far inside the 25% race limit). Buy slippage cap 200 bps,
+//     sell cap 300 bps. At most one order per reply. No shorts, no
+//     leverage, no position above 100% of equity.
+//
+// The two slices share one account position: the bot tracks each slice's
+// quantity from the fills (attributed by client_id), so a filler sell
+// sells only the filler quantity while the core keeps riding.
 //
 // All decisions use exact integer arithmetic (BigInt) on the raw price
 // units the harness sends. No floats, no clock, no network, no environment,
@@ -32,7 +41,7 @@
 // Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on stdin/stdout.
 // One reply per batch, echoing its seq. Orders decided on a batch fill at
 // the next bar's open; a sell rejected for slippage is retried on the next
-// bar because the position is tracked from the account, not from orders sent.
+// bar because the slices are tracked from the fills, not from orders sent.
 
 import { createInterface } from "node:readline";
 
@@ -42,18 +51,18 @@ const BPS = 10_000n;
 const LOOKBACK_BARS = 60; // bars of history defining the breakout high
 const ENTRY_BPS = 30n; // close must clear the 60-bar high by this much
 const TRAIL_BPS = 100n; // sell when close falls this far below peak close
+const CORE_RESERVE = 150_000_000n; // $150 cash kept back for the filler
+const MIN_BUY = 100_000_000n; // $100, the minimum notional per buy
 const FILLER_NOTIONAL = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
-const FILLER_EVERY_BARS = 15; // scored bars between filler buys, flat only
-const FILLER_CATCHUP_EVERY_BARS = 5; // tighter cadence when trades lag pace
+const FILLER_EVERY_BARS = 18; // scored bars between filler buys (grid)
+const FILLER_CATCHUP_EVERY_BARS = 5; // tighter grid when trades lag pace
 const FILLER_CATCHUP_BAR = 200; // scored bar from which the lag check arms
 const FILLER_CATCHUP_TRADES = 16; // fills below this at the check bar = lagging
-const FILLER_TAKE_BPS = 25n; // filler sells at +25 bps over its entry close
+const FILLER_TAKE_BPS = 15n; // filler sells at +15 bps over its entry close
 const FILLER_MAX_HOLD_BARS = 10; // filler sells after this many bars held
 const DRAWDOWN_FLATTEN_BPS = 300n; // flatten + halt at 3% equity drawdown
 const BUY_SLIPPAGE_BPS = 200;
 const SELL_SLIPPAGE_BPS = 300;
-
-type Mode = "flat" | "pending-core" | "core" | "pending-filler" | "filler";
 
 interface Order {
   side: "buy" | "sell";
@@ -71,7 +80,9 @@ interface Bar {
 
 interface Fill {
   client_id: string;
+  side: string;
   status: string;
+  qty: string;
 }
 
 interface Position {
@@ -103,12 +114,13 @@ class Bot {
   private closes: bigint[] = [];
   private scoredSeen = 0;
   private trades = 0;
-  private mode: Mode = "flat";
-  private pendingSeq = -1;
+  private coreQty = 0n;
+  private fillerQty = 0n;
+  private sliceByClient = new Map<string, "core" | "filler">();
   private peakClose = 0n;
   private fillerEntryClose = 0n;
   private fillerHeldBars = 0;
-  private fillerTimer = 0;
+  private nextFillerBar = FILLER_EVERY_BARS;
   private peakEquity = 0n;
   private halted = false;
   private nextId = 1;
@@ -118,139 +130,145 @@ class Bot {
     this.peakEquity = BigInt(hello.capital.quote_units);
   }
 
-  private clientId(): string {
+  private clientId(slice: "core" | "filler"): string {
     const id = "o" + String(this.nextId);
     this.nextId += 1;
+    this.sliceByClient.set(id, slice);
     return id;
   }
 
-  private buy(notional: bigint): Order {
+  private buy(notional: bigint, slice: "core" | "filler"): Order {
     return {
       side: "buy",
-      client_id: this.clientId(),
+      client_id: this.clientId(slice),
       symbol: SYMBOL,
       notional_quote_units: notional.toString(),
       max_slippage_bps: BUY_SLIPPAGE_BPS,
     };
   }
 
-  private sellAll(held: bigint): Order {
+  /**
+   * A sell of `qty`. The slice tag says what it sells: "filler" sells only
+   * the filler slice, "core" sells the whole position (core + filler).
+   */
+  private sell(qty: bigint, slice: "core" | "filler"): Order {
     return {
       side: "sell",
-      client_id: this.clientId(),
+      client_id: this.clientId(slice),
       symbol: SYMBOL,
-      qty: held.toString(),
+      qty: qty.toString(),
       max_slippage_bps: SELL_SLIPPAGE_BPS,
     };
   }
 
-  /** Fold a batch in: fills, account, then the new bar. Returns held qty. */
-  applyBatch(batch: Batch): bigint {
+  /**
+   * Fold a batch in: fills (attributed to slices by client_id), account,
+   * then the new bar. Returns the fills that armed a slice this batch.
+   */
+  applyBatch(batch: Batch): { coreFilled: boolean; fillerFilled: boolean } {
+    let coreFilled = false;
+    let fillerFilled = false;
     for (const fill of batch.fills ?? []) {
-      if (fill.status === "filled" && !fill.client_id.startsWith("_")) {
-        this.trades += 1;
+      if (fill.status !== "filled" || fill.client_id.startsWith("_")) continue;
+      this.trades += 1;
+      const slice = this.sliceByClient.get(fill.client_id);
+      if (slice === undefined) continue; // not one of our orders
+      const qty = BigInt(fill.qty);
+      if (fill.side === "buy") {
+        if (slice === "core") {
+          this.coreQty += qty;
+          coreFilled = true;
+        } else {
+          this.fillerQty += qty;
+          fillerFilled = true;
+        }
+      } else if (fill.side === "sell") {
+        if (slice === "filler") {
+          this.fillerQty -= qty;
+        } else {
+          // A "core"-tagged sell sells the whole position.
+          this.coreQty = 0n;
+          this.fillerQty = 0n;
+        }
       }
     }
     const account = batch.account;
     const equity = BigInt(account.equity_quote_units);
     if (equity > this.peakEquity) this.peakEquity = equity;
-    let held = 0n;
-    for (const pos of account.positions ?? []) {
-      if (pos.symbol === SYMBOL) held = BigInt(pos.qty);
-    }
     for (const bar of batch.bars ?? []) {
       if (bar.symbol === SYMBOL) this.closes.push(BigInt(bar.c));
     }
-    return held;
+    return { coreFilled, fillerFilled };
   }
 
-  decide(seq: number, held: bigint, cash: bigint): Order[] {
+  decide(
+    seq: number,
+    held: bigint,
+    cash: bigint,
+    armed: { coreFilled: boolean; fillerFilled: boolean },
+  ): Order[] {
     if (seq < this.warmupBars) return []; // warmup bars build history only
     this.scoredSeen += 1;
     if (this.closes.length === 0) return [];
     const close = this.closes[this.closes.length - 1];
 
-    // A pending order that never produced a position was rejected: forget it.
-    if (
-      (this.mode === "pending-core" || this.mode === "pending-filler") &&
-      held === 0n &&
-      seq > this.pendingSeq + 1
-    ) {
-      this.mode = "flat";
-    }
-
-    // A position just appeared under a pending order: arm its exit rule.
-    if (held > 0n && this.mode === "pending-core") {
-      this.mode = "core";
-      this.peakClose = close;
-    } else if (held > 0n && this.mode === "pending-filler") {
-      this.mode = "filler";
+    // A slice just appeared: arm its exit rule at this bar's close.
+    if (armed.coreFilled) this.peakClose = close;
+    if (armed.fillerFilled) {
       this.fillerEntryClose = close;
       this.fillerHeldBars = 0;
     }
 
     // Drawdown guard: flatten everything and stop trading for the window.
     if (!this.halted && this.peakEquity > 0n) {
-      const equity = this.equityNow(held, close, cash);
+      const equity = cash + (held * close) / 10_000_000n;
       if (equity * BPS <= this.peakEquity * (BPS - DRAWDOWN_FLATTEN_BPS)) {
         this.halted = true;
-        if (held > 0n) return [this.sellAll(held)];
+        if (held > 0n) return [this.sell(held, "core")];
         return [];
       }
     }
     if (this.halted) return [];
 
-    if (held > 0n) {
-      if (this.mode === "core") {
-        if (close > this.peakClose) this.peakClose = close;
-        if (close * BPS <= this.peakClose * (BPS - TRAIL_BPS)) {
-          return [this.sellAll(held)];
-        }
-        return [];
+    // Core trailing stop: sells the whole position (both slices).
+    if (this.coreQty > 0n) {
+      if (close > this.peakClose) this.peakClose = close;
+      if (close * BPS <= this.peakClose * (BPS - TRAIL_BPS)) {
+        return [this.sell(held, "core")];
       }
-      if (this.mode === "filler") {
-        this.fillerHeldBars += 1;
-        if (
-          close * BPS >= this.fillerEntryClose * (BPS + FILLER_TAKE_BPS) ||
-          this.fillerHeldBars >= FILLER_MAX_HOLD_BARS
-        ) {
-          return [this.sellAll(held)];
-        }
-        return [];
-      }
-      // Position held but mode unknown (should not happen): hold it.
-      return [];
     }
 
-    // Flat: the position is gone (or was never held).
-    if (this.mode === "core" || this.mode === "filler") {
-      this.mode = "flat";
-      this.fillerTimer = 0;
+    // Filler exit: sells only the filler slice.
+    if (this.fillerQty > 0n) {
+      this.fillerHeldBars += 1;
+      if (
+        close * BPS >= this.fillerEntryClose * (BPS + FILLER_TAKE_BPS) ||
+        this.fillerHeldBars >= FILLER_MAX_HOLD_BARS
+      ) {
+        return [this.sell(this.fillerQty, "filler")];
+      }
     }
-    if (cash <= 0n) return [];
 
     // Core breakout entry: close clears the 60-bar high by 30 bps.
-    if (this.closes.length >= LOOKBACK_BARS + 1) {
+    if (this.coreQty === 0n && this.closes.length >= LOOKBACK_BARS + 1) {
       const high = this.highExcludingCurrent();
       if (close * BPS >= high * (BPS + ENTRY_BPS)) {
-        this.mode = "pending-core";
-        this.pendingSeq = seq;
-        return [this.buy(cash)];
+        const amount = cash - CORE_RESERVE;
+        if (amount >= MIN_BUY) return [this.buy(amount, "core")];
       }
     }
 
-    // Timer filler: $100 every 15 flat bars (every 5 if trades lag pace).
-    const every =
-      this.scoredSeen >= FILLER_CATCHUP_BAR &&
-      this.trades < FILLER_CATCHUP_TRADES
-        ? FILLER_CATCHUP_EVERY_BARS
-        : FILLER_EVERY_BARS;
-    this.fillerTimer += 1;
-    if (this.fillerTimer >= every && cash >= FILLER_NOTIONAL) {
-      this.fillerTimer = 0;
-      this.mode = "pending-filler";
-      this.pendingSeq = seq;
-      return [this.buy(FILLER_NOTIONAL)];
+    // Timer filler: $100 on the grid, whenever no filler slice is held.
+    if (this.fillerQty === 0n && cash >= FILLER_NOTIONAL) {
+      const every =
+        this.scoredSeen >= FILLER_CATCHUP_BAR &&
+        this.trades < FILLER_CATCHUP_TRADES
+          ? FILLER_CATCHUP_EVERY_BARS
+          : FILLER_EVERY_BARS;
+      if (this.scoredSeen >= this.nextFillerBar) {
+        this.nextFillerBar = this.scoredSeen + every;
+        return [this.buy(FILLER_NOTIONAL, "filler")];
+      }
     }
     return [];
   }
@@ -263,13 +281,6 @@ class Bot {
       if (this.closes[i] > high) high = this.closes[i];
     }
     return high;
-  }
-
-  /** Equity at the latest close, from the account's own cash + position. */
-  private equityNow(held: bigint, close: bigint, cash: bigint): bigint {
-    if (held === 0n || this.closes.length === 0) return cash;
-    // qty_scale 8, price_scale 5, quote_scale 6: value = qty * price / 10^7.
-    return cash + (held * close) / 10_000_000n;
   }
 }
 
@@ -288,9 +299,13 @@ async function main(): Promise<void> {
       bot = new Bot(hello);
     } else if (msg.type === "batch") {
       const batch = msg as Batch;
-      const held = bot!.applyBatch(batch);
+      const armed = bot!.applyBatch(batch);
+      let held = 0n;
+      for (const pos of batch.account.positions ?? []) {
+        if (pos.symbol === SYMBOL) held = BigInt(pos.qty);
+      }
       const cash = BigInt(batch.account.cash_quote_units);
-      const orders = bot!.decide(batch.seq, held, cash);
+      const orders = bot!.decide(batch.seq, held, cash, armed);
       process.stdout.write(
         JSON.stringify({ type: "reply", seq: batch.seq, orders }) + "\n",
       );
